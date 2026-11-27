@@ -942,7 +942,38 @@ function loadJsQR() {
     document.head.appendChild(s);
   });
 }
+// ZXing（WebAssembly 版）：對很密的 QR Code（例如中油左邊那個）比手機內建辨識和 jsQR 都準
+var ZX = null;
+function loadZX() {
+  if (ZX) return ZX;
+  ZX = new Promise(function (res) {
+    if (window.ZXingWASM) return res(window.ZXingWASM);
+    var s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.3/dist/iife/reader/index.js';
+    s.onload = function () { res(window.ZXingWASM || null); };
+    s.onerror = function () { ZX = null; res(null); };
+    document.head.appendChild(s);
+  });
+  return ZX;
+}
+function zxIn(ctx, rects, cands) {
+  var z = window.ZXingWASM;
+  if (!z || !z.readBarcodes) return [];
+  return rects.map(function (rc) {
+    var p;
+    try { p = Promise.resolve(z.readBarcodes(ctx.getImageData(rc[0], rc[1], rc[2], rc[3]), { formats: ['QRCode'], tryHarder: true, maxNumberOfSymbols: 2 })); }
+    catch (e) { return Promise.resolve(); }
+    return p.then(function (rs) {
+      (rs || []).forEach(function (r) {
+        if (r.isValid === false) return;
+        if (r.bytes && r.bytes.length) cands.push(Array.prototype.slice.call(r.bytes));
+        else if (r.text) cands.push(textBytes(r.text));
+      });
+    }).catch(function () {});
+  });
+}
 function openScanner() {
+  loadZX();
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { toast('這個瀏覽器不能使用相機，請用 https 網址開啟'); return; }
   var box = document.createElement('div');
   box.className = 'scanner';
@@ -1040,6 +1071,10 @@ function detectIn(source, w, h, thorough) {
     jsqrIn(ctx, W, H, rects, cands, false);
     if (thorough || SC.n % 2 === 1) jsqrIn(ctx, W, H, halves, cands, true);
   }
+  // 還沒讀到左邊時，用 ZXing 再找一次（拍照辨識時整張和左右半都找）
+  if (window.ZXingWASM && (thorough || (!SC.left && SC.n % 2 === 0))) {
+    tries = tries.concat(zxIn(ctx, thorough ? [[0, 0, W, H]].concat(halves) : [halves[0], mid], cands));
+  }
   return Promise.all(tries).then(function () { return cands; });
 }
 function scanFrame() {
@@ -1058,7 +1093,7 @@ function scanPhoto(file) {
   var img = new Image(), url = URL.createObjectURL(file);
   img.onload = function () {
     SC.busy = true;
-    detectIn(img, img.naturalWidth, img.naturalHeight, true).then(function (list) {
+    loadZX().then(function () { return SC ? detectIn(img, img.naturalWidth, img.naturalHeight, true) : []; }).then(function (list) {
       URL.revokeObjectURL(url);
       if (!SC) return; SC.busy = false;
       list.forEach(function (b) { if (SC) takeCode(b); });
