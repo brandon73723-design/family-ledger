@@ -992,29 +992,55 @@ function textBytes(str) {
   // BarcodeDetector 回傳文字：純 ASCII／UTF-8 的發票可以還原成原始位元組
   var b = Array.prototype.slice.call(new TextEncoder().encode(str)); b.fromText = true; return b;
 }
-function detectIn(source, w, h) {
-  var cands = [];
-  if (SC && SC.det) {
-    return SC.det.detect(source).then(function (codes) {
-      codes.forEach(function (c) { if (c.rawValue) cands.push(textBytes(c.rawValue)); });
-      return cands;
-    }).catch(function () { return cands; });
-  }
-  if (!window.jsQR) return Promise.resolve(cands);
-  // jsQR：用原始解析度，分成整張、左半、右半、中間四塊，左邊那個密的 QR 才讀得到
-  var c = SC.canvas, ctx = c.getContext('2d', { willReadFrequently: true });
-  var big = Math.min(1, 1600 / w); c.width = Math.round(w * big); c.height = Math.round(h * big);
-  ctx.drawImage(source, 0, 0, c.width, c.height);
-  var W = c.width, H = c.height, rects = [[0, 0, Math.round(W * 0.6), H], [Math.round(W * 0.4), 0, W - Math.round(W * 0.4), H],
-    [Math.round(W * 0.15), Math.round(H * 0.15), Math.round(W * 0.7), Math.round(H * 0.7)]];
-  SC.n++;
-  if (SC.n % 3 === 0) rects.push([0, 0, W, H]);
+function jsqrIn(ctx, W, H, rects, cands, boost) {
   rects.forEach(function (rc) {
     var img = ctx.getImageData(rc[0], rc[1], rc[2], rc[3]);
-    var code = window.jsQR(img.data, img.width, img.height, { inversionAttempts: 'attemptBoth' });
+    if (boost) {
+      // 熱感紙偏灰、對比低：拉高對比再找一次
+      var d = img.data, lo = 255, hi = 0, i, v;
+      for (i = 0; i < d.length; i += 16) { v = (d[i] + d[i + 1] + d[i + 2]) / 3; if (v < lo) lo = v; if (v > hi) hi = v; }
+      var k = 255 / Math.max(40, hi - lo);
+      for (i = 0; i < d.length; i += 4) { v = ((d[i] + d[i + 1] + d[i + 2]) / 3 - lo) * k; v = v < 0 ? 0 : v > 255 ? 255 : v; d[i] = d[i + 1] = d[i + 2] = v; }
+    }
+    var code = window.jsQR(img.data, img.width, img.height, { inversionAttempts: 'dontInvert' });
     if (code && code.binaryData && code.binaryData.length) cands.push(Array.prototype.slice.call(code.binaryData));
   });
-  return Promise.resolve(cands);
+}
+function detectIn(source, w, h, thorough) {
+  var cands = [];
+  SC.n++;
+  var c = SC.canvas, ctx = c.getContext('2d', { willReadFrequently: true });
+  var big = Math.min(thorough ? 2 : 1, (thorough ? 2400 : 1600) / w);
+  c.width = Math.round(w * big); c.height = Math.round(h * big);
+  ctx.drawImage(source, 0, 0, c.width, c.height);
+  var W = c.width, H = c.height;
+  var halves = [[0, 0, Math.round(W * 0.6), H], [Math.round(W * 0.4), 0, W - Math.round(W * 0.4), H]];
+  var mid = [Math.round(W * 0.1), Math.round(H * 0.2), Math.round(W * 0.8), Math.round(H * 0.6)];
+  var tries = [];
+  if (SC.det) {
+    // 手機內建辨識：輪流試整張畫面和放大的左半、右半（密的左邊 QR 放大後比較讀得到）
+    var srcs = thorough ? [source] : [SC.n % 2 ? source : null];
+    if (thorough || SC.n % 2 === 0) halves.concat([mid]).forEach(function (rc) {
+      var cc = document.createElement('canvas'), s = Math.min(2, 1400 / rc[2]);
+      cc.width = Math.round(rc[2] * s); cc.height = Math.round(rc[3] * s);
+      cc.getContext('2d').drawImage(c, rc[0], rc[1], rc[2], rc[3], 0, 0, cc.width, cc.height);
+      srcs.push(cc);
+    });
+    srcs.forEach(function (src) {
+      if (!src) return;
+      tries.push(SC.det.detect(src).then(function (codes) {
+        codes.forEach(function (x) { if (x.rawValue) cands.push(textBytes(x.rawValue)); });
+      }).catch(function () {}));
+    });
+  }
+  // jsQR 也一起跑（內建辨識讀不到某些發票時的備援）；每隔幾張做一次對比加強
+  if (window.jsQR && (!SC.det || thorough || SC.n % 3 === 0)) {
+    var rects = halves.concat([mid]);
+    if (thorough || SC.n % 6 === 0) rects.push([0, 0, W, H]);
+    jsqrIn(ctx, W, H, rects, cands, false);
+    if (thorough || SC.n % 2 === 1) jsqrIn(ctx, W, H, halves, cands, true);
+  }
+  return Promise.all(tries).then(function () { return cands; });
 }
 function scanFrame() {
   if (!SC || SC.busy) return;
@@ -1032,7 +1058,7 @@ function scanPhoto(file) {
   var img = new Image(), url = URL.createObjectURL(file);
   img.onload = function () {
     SC.busy = true;
-    detectIn(img, img.naturalWidth, img.naturalHeight).then(function (list) {
+    detectIn(img, img.naturalWidth, img.naturalHeight, true).then(function (list) {
       URL.revokeObjectURL(url);
       if (!SC) return; SC.busy = false;
       list.forEach(function (b) { if (SC) takeCode(b); });
@@ -1072,7 +1098,16 @@ function decodeBytes(arr, enc) {
       var b = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i);
       return new TextDecoder('utf-8').decode(b);
     }
-    return new TextDecoder(enc === '0' ? 'big5' : 'utf-8').decode(u8);
+    var txt = new TextDecoder(enc === '0' ? 'big5' : 'utf-8').decode(u8);
+    // 有些店家（例如加油站）把 Big5 位元組當成 Latin-1 再存成 UTF-8：還原回 Big5
+    var u = new TextDecoder('utf-8').decode(u8);
+    if (u.indexOf('�') < 0 && /[\u0080-ÿ]/.test(u) && !/[^\u0000-ÿ]/.test(u)) {
+      var lb = new Uint8Array(u.length); for (var j = 0; j < u.length; j++) lb[j] = u.charCodeAt(j);
+      var b5 = new TextDecoder('big5').decode(lb);
+      if (b5.indexOf('�') < 0) return b5;
+    }
+    if (enc !== '0' && txt.indexOf('�') >= 0) { var tb = new TextDecoder('big5').decode(u8); if (tb.indexOf('�') < 0) return tb; }
+    return txt;
   } catch (e) { return ''; }
 }
 function parseInvoice(left, right) {
