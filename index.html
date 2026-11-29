@@ -645,12 +645,24 @@ function catDetail(d, cat, total) {
 }
 
 function donut(entries, total) {
-  var R = 60, C = 2 * Math.PI * R, off = 0;
+  // 每一塊用獨立的扇形路徑畫（不用 stroke-dasharray，手機 Chrome 在起點接縫會畫出缺角）
+  var R = 60, sum = 0, a0 = 0;
+  entries.forEach(function (e) { sum += Math.max(0, e.v); });
+  var base = Math.max(total || 0, sum) || 1;
+  function pt(a) { return (75 + R * Math.sin(a)).toFixed(3) + ' ' + (75 - R * Math.cos(a)).toFixed(3); }
   var arcs = entries.map(function (e, i) {
-    var len = total ? e.v / total * C : 0;
-    var s = '<circle cx="75" cy="75" r="' + R + '" fill="none" stroke-width="22" style="stroke:' + COLORS[i % COLORS.length] +
-      '" stroke-dasharray="' + len.toFixed(2) + ' ' + (C - len).toFixed(2) + '" stroke-dashoffset="' + (-off).toFixed(2) + '" transform="rotate(-90 75 75)"></circle>';
-    off += len; return s;
+    var frac = Math.max(0, e.v) / base;
+    if (frac <= 0) return '';
+    var col = COLORS[i % COLORS.length], s;
+    if (frac >= 0.9999) {
+      s = '<circle cx="75" cy="75" r="' + R + '" fill="none" stroke-width="22" style="stroke:' + col + '"></circle>';
+    } else {
+      var a1 = a0 + frac * 2 * Math.PI;
+      s = '<path d="M ' + pt(a0) + ' A ' + R + ' ' + R + ' 0 ' + (frac > 0.5 ? 1 : 0) + ' 1 ' + pt(a1) +
+        '" fill="none" stroke-width="22" stroke-linecap="butt" style="stroke:' + col + '"></path>';
+      a0 = a1;
+    }
+    return s;
   }).join('');
   return '<svg viewBox="0 0 150 150" role="img" aria-label="各分類支出比例">' + arcs +
     '<text x="75" y="72" text-anchor="middle" style="fill:var(--muted);font-size:11px">本月支出</text>' +
